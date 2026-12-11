@@ -1,0 +1,7 @@
+app/model.pt
+app/metrics.json
+__pycache__/
+*.pyc
+kaggle_output/
+.venv/
+kaggle.json
