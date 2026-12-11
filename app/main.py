@@ -31,9 +31,9 @@ model.eval()
 
 METRICS = json.loads(METRICS_PATH.read_text())
 
-# Same preprocessing as the test-set evaluation in kaggle/train.py
+# Same preprocessing as the test-set evaluation in kaggle/train.py (resize 240, centre 224)
 TF = transforms.Compose([
-    transforms.Resize(256),
+    transforms.Resize(240),
     transforms.CenterCrop(224),
     transforms.ToTensor(),
     transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
