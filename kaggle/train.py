@@ -3,8 +3,10 @@
 Two cases, decided automatically:
   * FIRST RUN  - the checkpoint dataset has no model.pt yet:
       ImageNet-pretrained ResNet-50, trained on all of train.txt for 15-20 epochs.
-      Epoch 1 runs on ONE GPU and the remaining epochs on BOTH GPUs (nn.DataParallel),
+      Epoch 1 runs on ONE GPU (in this process) and the remaining epochs on BOTH GPUs with
+      DistributedDataParallel (torchrun, one process per GPU, NCCL all-reduce of gradients),
       so the log contains the 1-GPU vs 2-GPU epoch time needed for the Speedup section.
+      (nn.DataParallel was measured at 0.49x on this Kaggle image, so it is not used.)
   * RETRAIN    - the checkpoint dataset already has model.pt:
       load it and train 5 more epochs on (new batch rows + 30,000 random train.txt images).
 
@@ -18,6 +20,9 @@ Outputs written to /kaggle/working (downloaded by Jenkins with `kaggle kernels o
 Accuracy is ALWAYS top-1 accuracy on test.txt; test images are never used for training.
 """
 import csv
+import inspect
+import subprocess
+import sys
 import json
 import math
 import os
@@ -34,7 +39,7 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 
-T_START = time.time()
+T_START = float(os.environ.get("FOOD_T0", time.time()))   # DDP workers share the parent clock
 
 # ----------------------------------------------------------------------------- config
 STUDENT_ID = "FA23-BCS-037"
@@ -53,16 +58,20 @@ FIRST_LR = 0.03
 RETRAIN_EPOCHS = 5
 RETRAIN_EXTRA = 30000             # random train.txt images mixed with the new batch
 RETRAIN_LR = 0.003
-BATCH_SIZE = 192                  # total batch (split over the GPUs by DataParallel)
+BATCH_SIZE = 192                  # global batch (96 per GPU under DDP)
 NUM_WORKERS = max(2, os.cpu_count() or 2)
 CACHE_WORKERS = 16               # /kaggle/input is latency-bound: many parallel readers help
-CHANNELS_LAST = False            # chosen by the start-up benchmark
+CHANNELS_LAST = True             # 331 vs 278 img/s on one T4 (measured)
 STORE, CROP = 240, 224            # cached size / training+test crop (app: Resize 240 + CenterCrop 224)
 MEAN, STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
 
 
+RANK = int(os.environ.get("RANK", "0"))
+
+
 def log(*a):
-    print(f"[{(time.time() - T_START) / 60:6.2f} min]", *a, flush=True)
+    if RANK == 0:
+        print(f"[{(time.time() - T_START) / 60:6.2f} min]", *a, flush=True)
 
 
 # ----------------------------------------------------------------------------- locate inputs
@@ -186,7 +195,7 @@ def build_model(n_classes, pretrained):
 
 
 class AmpWrap(nn.Module):
-    """autocast INSIDE forward, so every DataParallel replica thread really runs in fp16."""
+    """Runs the wrapped model under fp16 autocast."""
     def __init__(self, m):
         super().__init__()
         self.m = m
@@ -196,46 +205,8 @@ class AmpWrap(nn.Module):
             return self.m(x)
 
 
-def wrap(model, multi):
-    net = AmpWrap(model)
-    return nn.DataParallel(net) if multi else net
-
-
-def benchmark(n_gpu, n_classes):
-    """~1 min synthetic test: 1 GPU vs DataParallel, NCHW vs channels_last. Picks the fastest setup."""
-    crit = nn.CrossEntropyLoss()
-    res = {}
-    for cl in (False, True):
-        m = build_model(n_classes, pretrained=False).cuda()
-        if cl:
-            m = m.to(memory_format=torch.channels_last)
-        opt = torch.optim.SGD(m.parameters(), lr=0.0)
-        sc = make_scaler()
-        x = torch.randn(BATCH_SIZE, 3, CROP, CROP, device="cuda")
-        x = x.contiguous(memory_format=torch.channels_last) if cl else x
-        y = torch.randint(0, n_classes, (BATCH_SIZE,), device="cuda")
-        for multi in ([False, True] if n_gpu > 1 else [False]):
-            net = wrap(m, multi)
-            for i in range(25):
-                if i == 5:
-                    torch.cuda.synchronize(); t0 = time.time()
-                with torch.autocast("cuda", dtype=torch.float16):
-                    loss = crit(net(x), y)
-                opt.zero_grad(set_to_none=True)
-                sc.scale(loss).backward(); sc.step(opt); sc.update()
-            torch.cuda.synchronize()
-            ips = 20 * BATCH_SIZE / (time.time() - t0)
-            res[(multi, cl)] = ips
-            log(f"BENCH {'2 GPUs (DataParallel)' if multi else '1 GPU'}, "
-                f"{'channels_last' if cl else 'NCHW'}: {ips:.0f} img/s")
-        del m, opt, net, x, y
-        torch.cuda.empty_cache()
-    multi = n_gpu > 1
-    best_cl = max((False, True), key=lambda c: res[(multi, c)])
-    one, two = res[(False, best_cl)], res.get((True, best_cl))
-    log(f"BENCH choice: {'channels_last' if best_cl else 'NCHW'}"
-        + (f"; 2-GPU speedup {two / one:.2f}x" if two else ""))
-    return best_cl, {f"{'2gpu' if k[0] else '1gpu'}_{'cl' if k[1] else 'nchw'}": round(v) for k, v in res.items()}
+def mformat():
+    return torch.channels_last if CHANNELS_LAST else torch.contiguous_format
 
 
 def make_scaler():
@@ -245,17 +216,30 @@ def make_scaler():
         return torch.cuda.amp.GradScaler()
 
 
-def train_epoch(net, arr, labels, opt, lr_fn, scaler, crit, rng):
+def cosine(lr, p):
+    return lr * 0.5 * (1 + math.cos(math.pi * min(max(p, 0.0), 1.0)))
+
+
+def lr_for(kind, ep, epochs):
+    if kind == "first":
+        if ep == 1:
+            return lambda f: FIRST_LR * (0.1 + 0.9 * f)        # warm-up
+        if ep == 2:
+            return lambda f: FIRST_LR
+        return lambda f: cosine(FIRST_LR, ((ep - 3) + f) / max(1, epochs - 2))
+    return lambda f: cosine(RETRAIN_LR, ((ep - 1) + f) / RETRAIN_EPOCHS)
+
+
+def train_epoch(net, arr, labels, order, bsz, opt, lr_fn, scaler, crit):
+    """order = indices this process trains on (already shuffled); bsz = per-process batch."""
     net.train()
-    n = len(labels)
-    perm = np.random.permutation(n)
-    steps = n // BATCH_SIZE
+    steps = len(order) // bsz
     t0, seen, loss_sum, correct = time.time(), 0, 0.0, 0
     for s in range(steps):
-        idx = perm[s * BATCH_SIZE:(s + 1) * BATCH_SIZE]
+        idx = order[s * bsz:(s + 1) * bsz]
         for g in opt.param_groups:
             g["lr"] = lr_fn(s / steps)
-        x = gpu_batch(arr, idx, True, rng)
+        x = gpu_batch(arr, idx, True)
         y = torch.from_numpy(labels[idx]).cuda(non_blocking=True)
         with torch.autocast("cuda", dtype=torch.float16):
             out = net(x)
@@ -268,25 +252,38 @@ def train_epoch(net, arr, labels, opt, lr_fn, scaler, crit, rng):
         loss_sum += loss.item() * y.size(0)
         correct += (out.argmax(1) == y).sum().item()
     torch.cuda.synchronize()
-    return time.time() - t0, loss_sum / seen, correct / seen
+    return time.time() - t0, loss_sum / max(1, seen), correct / max(1, seen)
 
 
 @torch.no_grad()
-def evaluate(net, arr, labels):
+def count_correct(net, arr, labels, order):
     net.eval()
     correct = 0
-    for s in range(0, len(labels), 384):
-        idx = np.arange(s, min(s + 384, len(labels)))
-        x = gpu_batch(arr, idx, False, None)
+    for s in range(0, len(order), 256):
+        idx = order[s:s + 256]
+        x = gpu_batch(arr, idx, False)
         y = torch.from_numpy(labels[idx]).cuda(non_blocking=True)
         with torch.autocast("cuda", dtype=torch.float16):
             out = net(x)
         correct += (out.argmax(1) == y).sum().item()
-    return correct / len(labels)
+    return correct
 
 
-def cosine(lr, p):
-    return lr * 0.5 * (1 + math.cos(math.pi * min(max(p, 0.0), 1.0)))
+def bench_1gpu(n_classes, steps=20):
+    m = build_model(n_classes, pretrained=False).cuda().to(memory_format=mformat())
+    net, opt, sc, crit = AmpWrap(m), torch.optim.SGD(m.parameters(), lr=0.0), make_scaler(), nn.CrossEntropyLoss()
+    x = torch.randn(BATCH_SIZE, 3, CROP, CROP, device="cuda").contiguous(memory_format=mformat())
+    y = torch.randint(0, n_classes, (BATCH_SIZE,), device="cuda")
+    for i in range(steps + 5):
+        if i == 5:
+            torch.cuda.synchronize(); t0 = time.time()
+        loss = crit(net(x).float(), y)
+        opt.zero_grad(set_to_none=True); sc.scale(loss).backward(); sc.step(opt); sc.update()
+    torch.cuda.synchronize()
+    ips = steps * BATCH_SIZE / (time.time() - t0)
+    del m, net, opt, x, y
+    torch.cuda.empty_cache()
+    return ips
 
 
 def system_info():
@@ -299,7 +296,123 @@ def system_info():
     return f"{ram}, /tmp free {disk.free / 1e9:.0f} GB, CPUs {os.cpu_count()}"
 
 
-# ----------------------------------------------------------------------------- main
+# ----------------------------------------------------------------------------- DDP (one process per GPU)
+def script_path():
+    p = Path(sys.argv[0]) if sys.argv and sys.argv[0] else None
+    if p and p.is_file() and p.suffix == ".py":
+        return str(p.resolve())
+    try:
+        f = Path(__file__)
+        if f.is_file():
+            return str(f.resolve())
+    except NameError:
+        pass
+    copy = Path("/tmp/food_train_copy.py")          # last resort: dump our own source
+    copy.write_text(inspect.getsource(sys.modules["__main__"]))
+    return str(copy)
+
+
+def run_ddp(cfg, n_gpu):
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cfg_path = CACHE_DIR / f"ddp_{cfg['kind']}.json"
+    cfg["out_json"] = str(CACHE_DIR / f"ddp_{cfg['kind']}_result.json")
+    cfg_path.write_text(json.dumps(cfg))
+    env = dict(os.environ, FOOD_DDP_ROLE="worker", FOOD_DDP_CFG=str(cfg_path), FOOD_T0=str(T_START),
+               OMP_NUM_THREADS="2")
+    cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone",
+           f"--nproc_per_node={n_gpu}", script_path()]
+    log(f"launching DDP ({cfg['kind']}): {' '.join(cmd)}")
+    r = subprocess.run(cmd, env=env)
+    if r.returncode != 0:
+        raise SystemExit(f"DDP workers failed with exit code {r.returncode}")
+    return json.loads(Path(cfg["out_json"]).read_text())
+
+
+def ddp_worker():
+    import torch.distributed as dist
+    from torch.nn.parallel import DistributedDataParallel as DDP
+    global MEAN_T, STD_T
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    torch.cuda.set_device(local_rank)
+    dist.init_process_group("nccl")
+    rank, world = dist.get_rank(), dist.get_world_size()
+    cfg = json.loads(Path(os.environ["FOOD_DDP_CFG"]).read_text())
+    torch.backends.cudnn.benchmark = True
+    torch.manual_seed(SEED + rank)
+    MEAN_T = torch.tensor(MEAN, device="cuda").view(1, 3, 1, 1) * 255
+    STD_T = torch.tensor(STD, device="cuda").view(1, 3, 1, 1) * 255
+    per = BATCH_SIZE // world
+    n_classes = cfg["n_classes"]
+    result = {}
+
+    if cfg["kind"] == "bench":                                   # synthetic speed test + DDP smoke test
+        m = build_model(n_classes, pretrained=False).cuda().to(memory_format=mformat())
+        net = DDP(AmpWrap(m), device_ids=[local_rank])
+        opt, sc, crit = torch.optim.SGD(m.parameters(), lr=0.0), make_scaler(), nn.CrossEntropyLoss()
+        x = torch.randn(per, 3, CROP, CROP, device="cuda").contiguous(memory_format=mformat())
+        y = torch.randint(0, n_classes, (per,), device="cuda")
+        for i in range(25):
+            if i == 5:
+                torch.cuda.synchronize(); dist.barrier(); t0 = time.time()
+            loss = crit(net(x).float(), y)
+            opt.zero_grad(set_to_none=True); sc.scale(loss).backward(); sc.step(opt); sc.update()
+        torch.cuda.synchronize(); dist.barrier()
+        result["img_per_s"] = 20 * per * world / (time.time() - t0)
+    else:
+        kind = cfg["kind"]                                       # "first" (epochs 2..E) or "retrain"
+        train_x = np.load(cfg["train_x"], mmap_mode="r")
+        train_y = np.load(cfg["train_y"])
+        test_x = np.load(cfg["test_x"], mmap_mode="r")
+        test_y = np.load(cfg["test_y"])
+        st = torch.load(cfg["state"], map_location="cpu", weights_only=False)
+        model = build_model(n_classes, pretrained=False)
+        model.load_state_dict(st["model"])
+        model = model.cuda().to(memory_format=mformat())
+        opt = torch.optim.SGD(model.parameters(), lr=cfg["lr"], momentum=0.9, nesterov=True, weight_decay=1e-4)
+        scaler = make_scaler()
+        if st.get("opt"):
+            opt.load_state_dict(st["opt"])
+        if st.get("scaler"):
+            scaler.load_state_dict(st["scaler"])
+        net = DDP(AmpWrap(model), device_ids=[local_rank])
+        crit = nn.CrossEntropyLoss(label_smoothing=0.1)
+        n = len(train_y)
+        steps = (n // world) // per
+        epochs, ep, logs = cfg["epochs"], cfg["start_epoch"] - 1, []
+        while ep < epochs:
+            ep += 1
+            perm = np.random.RandomState((SEED + ep) % (2 ** 31)).permutation(n)
+            order = perm[rank::world][:steps * per]
+            dist.barrier()
+            sec, loss, acc = train_epoch(net, train_x, train_y, order, per, opt,
+                                         lr_for(kind, ep, epochs), scaler, crit)
+            dist.barrier()
+            logs.append({"epoch": ep, "gpus": world, "seconds": round(sec, 1),
+                         "loss": round(loss, 4), "train_acc": round(acc, 4)})
+            log(f"epoch {ep:2d}/{epochs} on {world} GPU(s) [DDP]: {sec:7.1f} s  loss {loss:.4f}  train_acc {acc:.4f}")
+            if cfg.get("auto_epochs") and ep == cfg["start_epoch"]:
+                t = torch.zeros(1, dtype=torch.long, device="cuda")
+                if rank == 0:
+                    left = TARGET_MINUTES - (time.time() - T_START) / 60 - 1.5
+                    t[0] = int(min(MAX_EPOCHS, max(MIN_EPOCHS, ep + round(left / (sec / 60)))))
+                dist.broadcast(t, 0)
+                epochs = int(t.item())
+                log(f"2-GPU (DDP) epoch takes {sec / 60:.1f} min -> training {epochs} epochs in total")
+        # test accuracy: each GPU evaluates half of test.txt, counts are summed
+        c = count_correct(AmpWrap(model), test_x, test_y, np.arange(len(test_y))[rank::world])
+        t = torch.tensor([c], dtype=torch.long, device="cuda")
+        dist.all_reduce(t)
+        result.update(test_acc=t.item() / len(test_y), epochs=logs, total_epochs=epochs)
+        if rank == 0:
+            torch.save({k: v.detach().float().cpu().contiguous() for k, v in model.state_dict().items()},
+                       cfg["out_model"])
+    if rank == 0:
+        Path(cfg["out_json"]).write_text(json.dumps(result))
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+# ----------------------------------------------------------------------------- main (parent process)
 def main():
     global MEAN_T, STD_T
     n_gpu = torch.cuda.device_count()
@@ -311,12 +424,9 @@ def main():
     if n_gpu < 2:
         log("WARNING: only 1 GPU visible - the assignment needs GPU T4 x2 (gpus must be 2).")
     torch.manual_seed(SEED % (2 ** 31))
-    np.random.seed(SEED % (2 ** 31))
-    rng = random.Random(SEED)
     torch.backends.cudnn.benchmark = True
     MEAN_T = torch.tensor(MEAN, device="cuda").view(1, 3, 1, 1) * 255
     STD_T = torch.tensor(STD, device="cuda").view(1, 3, 1, 1) * 255
-    global CHANNELS_LAST
 
     food = find_food_root()
     img_dir = food / "images"
@@ -326,51 +436,76 @@ def main():
     train_ids, test_ids, _ = split(SEED, food, TRAIN_FRAC, TEST_FRAC)
     log(f"split: train={len(train_ids)} test={len(test_ids)} classes={len(classes)}")
     lab = lambda image_id: cidx[image_id.split("/")[0]]
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     ckpts = find_files(CKPT_SLUG, "model.pt")
     first_run = len(ckpts) == 0
-    crit = nn.CrossEntropyLoss(label_smoothing=0.1)
-    scaler = make_scaler()
     info = {"student_id": STUDENT_ID, "mode": "first_run" if first_run else "retrain",
-            "gpus_visible": n_gpu, "batch_size": BATCH_SIZE, "epochs": []}
-    CHANNELS_LAST, info["benchmark_img_per_s"] = benchmark(n_gpu, len(classes))
-    mf = torch.channels_last if CHANNELS_LAST else torch.contiguous_format
+            "gpus_visible": n_gpu, "global_batch": BATCH_SIZE, "multi_gpu": "DistributedDataParallel (NCCL)",
+            "epochs": []}
+
+    # quick synthetic speed test (also checks that DDP works before the long part starts)
+    b1 = bench_1gpu(len(classes))
+    log(f"BENCH 1 GPU: {b1:.0f} img/s")
+    info["bench_1gpu_img_s"] = round(b1)
+    if n_gpu > 1:
+        b2 = run_ddp({"kind": "bench", "n_classes": len(classes)}, n_gpu)["img_per_s"]
+        log(f"BENCH {n_gpu} GPUs (DDP): {b2:.0f} img/s -> speedup {b2 / b1:.2f}x")
+        info["bench_ddp_img_s"] = round(b2)
+
+    def save_arrays(tag, ids, labels):
+        arr, sec = cache_images(img_dir, ids, tag)
+        np.save(CACHE_DIR / f"{tag}_y.npy", np.asarray(labels, dtype=np.int64))
+        return arr, sec
 
     if first_run:
         log("MODE: FIRST RUN (no model.pt in checkpoint dataset) -> ImageNet-pretrained ResNet-50")
         (OUT / "train.txt").write_text("\n".join(train_ids))
         (OUT / "test.txt").write_text("\n".join(test_ids))
-        train_x, s1 = cache_images(img_dir, train_ids, "train")
-        train_y = np.array([lab(i) for i in train_ids], dtype=np.int64)
-        test_x, s2 = cache_images(img_dir, test_ids, "test")
-        test_y = np.array([lab(i) for i in test_ids], dtype=np.int64)
+        train_x, s1 = save_arrays("train", train_ids, [lab(i) for i in train_ids])
+        test_x, s2 = save_arrays("test", test_ids, [lab(i) for i in test_ids])
         info["cache_seconds"] = round(s1 + s2, 1)
+        train_y = np.load(CACHE_DIR / "train_y.npy")
 
-        model = build_model(len(classes), pretrained=True).cuda().to(memory_format=mf)
+        # epoch 1 on ONE GPU, here in the parent process (timing baseline)
+        model = build_model(len(classes), pretrained=True).cuda().to(memory_format=mformat())
         opt = torch.optim.SGD(model.parameters(), lr=FIRST_LR, momentum=0.9, nesterov=True, weight_decay=1e-4)
-        epochs = MAX_EPOCHS   # decided after epoch 2 from the measured 2-GPU epoch time
-        ep = 0
-        while ep < epochs:
-            ep += 1
-            if ep == 1:
-                lr_fn = lambda f: FIRST_LR * (0.1 + 0.9 * f)          # warm-up
-            elif ep == 2:
-                lr_fn = lambda f: FIRST_LR
-            else:
-                lr_fn = lambda f, e=ep: cosine(FIRST_LR, ((e - 3) + f) / (epochs - 2))
-            # epoch 1 on a single GPU (timing baseline), the rest on all GPUs
-            used = 1 if (ep == 1 or n_gpu < 2) else n_gpu
-            net = wrap(model, used > 1)
-            sec, loss, acc = train_epoch(net, train_x, train_y, opt, lr_fn, scaler, crit, rng)
-            info["epochs"].append({"epoch": ep, "gpus": used, "seconds": round(sec, 1),
-                                   "loss": round(loss, 4), "train_acc": round(acc, 4)})
-            log(f"epoch {ep:2d}/{epochs} on {used} GPU(s): {sec:7.1f} s  loss {loss:.4f}  train_acc {acc:.4f}")
-            if ep == 2:
-                left = TARGET_MINUTES - (time.time() - T_START) / 60 - 1.5
-                epochs = int(min(MAX_EPOCHS, max(MIN_EPOCHS, 2 + round(left / (sec / 60)))))
-                log(f"2-GPU epoch takes {sec / 60:.1f} min -> training {epochs} epochs in total")
-        net = wrap(model, n_gpu > 1)
-        test_acc = evaluate(net, test_x, test_y)
+        scaler = make_scaler()
+        crit = nn.CrossEntropyLoss(label_smoothing=0.1)
+        order = np.random.RandomState((SEED + 1) % (2 ** 31)).permutation(len(train_y))
+        sec, loss, acc = train_epoch(AmpWrap(model), train_x, train_y, order, BATCH_SIZE, opt,
+                                     lr_for("first", 1, MAX_EPOCHS), scaler, crit)
+        info["epochs"].append({"epoch": 1, "gpus": 1, "seconds": round(sec, 1),
+                               "loss": round(loss, 4), "train_acc": round(acc, 4)})
+        log(f"epoch  1 on 1 GPU(s): {sec:7.1f} s  loss {loss:.4f}  train_acc {acc:.4f}")
+
+        if n_gpu > 1:
+            state = CACHE_DIR / "state_ep1.pt"
+            torch.save({"model": {k: v.cpu() for k, v in model.state_dict().items()},
+                        "opt": opt.state_dict(), "scaler": scaler.state_dict()}, state)
+            del model, opt
+            torch.cuda.empty_cache()
+            res = run_ddp({"kind": "first", "n_classes": len(classes), "state": str(state), "lr": FIRST_LR,
+                           "start_epoch": 2, "epochs": MAX_EPOCHS, "auto_epochs": True,
+                           "train_x": str(CACHE_DIR / "train.npy"), "train_y": str(CACHE_DIR / "train_y.npy"),
+                           "test_x": str(CACHE_DIR / "test.npy"), "test_y": str(CACHE_DIR / "test_y.npy"),
+                           "out_model": str(CACHE_DIR / "final.pt")}, n_gpu)
+            final_sd = torch.load(CACHE_DIR / "final.pt", map_location="cpu", weights_only=True)
+            info["epochs"] += res["epochs"]
+            info["total_epochs"] = res["total_epochs"]
+            test_acc = res["test_acc"]
+        else:   # 1-GPU fallback (not expected on T4 x2)
+            for ep in range(2, MIN_EPOCHS + 1):
+                order = np.random.RandomState((SEED + ep) % (2 ** 31)).permutation(len(train_y))
+                sec, loss, acc = train_epoch(AmpWrap(model), train_x, train_y, order, BATCH_SIZE, opt,
+                                             lr_for("first", ep, MIN_EPOCHS), scaler, crit)
+                info["epochs"].append({"epoch": ep, "gpus": 1, "seconds": round(sec, 1)})
+                log(f"epoch {ep:2d} on 1 GPU(s): {sec:7.1f} s  loss {loss:.4f}")
+            test_y = np.load(CACHE_DIR / "test_y.npy")
+            test_acc = count_correct(AmpWrap(model), test_x, test_y, np.arange(len(test_y))) / len(test_y)
+            final_sd = {k: v.detach().float().cpu() for k, v in model.state_dict().items()}
+            info["total_epochs"] = MIN_EPOCHS
+
         train_minutes = round((time.time() - T_START) / 60, 1)
         one = [e["seconds"] for e in info["epochs"] if e["gpus"] == 1]
         two = [e["seconds"] for e in info["epochs"] if e["gpus"] > 1]
@@ -378,9 +513,8 @@ def main():
             info["epoch_sec_1gpu"] = one[0]
             info["epoch_sec_2gpu"] = round(sum(two) / len(two), 1)
             info["speedup"] = round(one[0] / info["epoch_sec_2gpu"], 2)
-            log(f"SPEEDUP: 1 GPU epoch {one[0]} s vs {n_gpu} GPU epoch {info['epoch_sec_2gpu']} s "
+            log(f"SPEEDUP: 1 GPU epoch {one[0]} s vs {n_gpu} GPU (DDP) epoch {info['epoch_sec_2gpu']} s "
                 f"-> {info['speedup']}x")
-        info["total_epochs"] = epochs
         metrics = {"accuracy": round(test_acc, 4), "model_version": "initial",
                    "trained_on_batch": "none", "gpus": n_gpu, "train_minutes": train_minutes,
                    "student_id": STUDENT_ID}
@@ -411,24 +545,35 @@ def main():
         extra = random.Random().sample(train_ids, min(RETRAIN_EXTRA, len(train_ids)))
         items = rows + [(i, lab(i)) for i in extra]
         log(f"retrain set: {len(rows)} batch rows + {len(extra)} train.txt images = {len(items)}")
-        train_x, s1 = cache_images(img_dir, [i for i, _ in items], "retrain")
-        train_y = np.array([y for _, y in items], dtype=np.int64)
-        test_x, s2 = cache_images(img_dir, test_ids, "test")
-        test_y = np.array([lab(i) for i in test_ids], dtype=np.int64)
+        train_x, s1 = save_arrays("retrain", [i for i, _ in items], [y for _, y in items])
+        test_x, s2 = save_arrays("test", test_ids, [lab(i) for i in test_ids])
         info["cache_seconds"] = round(s1 + s2, 1)
-
-        model = build_model(len(classes), pretrained=False)
-        model.load_state_dict(ck["state_dict"])
-        model = model.cuda().to(memory_format=mf)
-        net = wrap(model, n_gpu > 1)
-        opt = torch.optim.SGD(model.parameters(), lr=RETRAIN_LR, momentum=0.9, nesterov=True, weight_decay=1e-4)
-        for ep in range(1, RETRAIN_EPOCHS + 1):
-            lr_fn = lambda f, e=ep: cosine(RETRAIN_LR, ((e - 1) + f) / RETRAIN_EPOCHS)
-            sec, loss, acc = train_epoch(net, train_x, train_y, opt, lr_fn, scaler, crit, rng)
-            info["epochs"].append({"epoch": ep, "gpus": n_gpu, "seconds": round(sec, 1),
-                                   "loss": round(loss, 4), "train_acc": round(acc, 4)})
-            log(f"retrain epoch {ep}/{RETRAIN_EPOCHS} on {n_gpu} GPU(s): {sec:6.1f} s  loss {loss:.4f}  train_acc {acc:.4f}")
-        test_acc = evaluate(net, test_x, test_y)
+        state = CACHE_DIR / "state_ckpt.pt"
+        torch.save({"model": ck["state_dict"]}, state)
+        if n_gpu > 1:
+            res = run_ddp({"kind": "retrain", "n_classes": len(classes), "state": str(state), "lr": RETRAIN_LR,
+                           "start_epoch": 1, "epochs": RETRAIN_EPOCHS, "auto_epochs": False,
+                           "train_x": str(CACHE_DIR / "retrain.npy"), "train_y": str(CACHE_DIR / "retrain_y.npy"),
+                           "test_x": str(CACHE_DIR / "test.npy"), "test_y": str(CACHE_DIR / "test_y.npy"),
+                           "out_model": str(CACHE_DIR / "final.pt")}, n_gpu)
+            final_sd = torch.load(CACHE_DIR / "final.pt", map_location="cpu", weights_only=True)
+            info["epochs"] = res["epochs"]
+            test_acc = res["test_acc"]
+        else:   # 1-GPU fallback
+            model = build_model(len(classes), pretrained=False)
+            model.load_state_dict(ck["state_dict"])
+            model = model.cuda().to(memory_format=mformat())
+            opt = torch.optim.SGD(model.parameters(), lr=RETRAIN_LR, momentum=0.9, nesterov=True, weight_decay=1e-4)
+            scaler, crit = make_scaler(), nn.CrossEntropyLoss(label_smoothing=0.1)
+            train_y = np.load(CACHE_DIR / "retrain_y.npy")
+            for ep in range(1, RETRAIN_EPOCHS + 1):
+                order = np.random.permutation(len(train_y))
+                sec, loss, acc = train_epoch(AmpWrap(model), train_x, train_y, order, BATCH_SIZE, opt,
+                                             lr_for("retrain", ep, RETRAIN_EPOCHS), scaler, crit)
+                log(f"retrain epoch {ep} on 1 GPU: {sec:6.1f} s  loss {loss:.4f}")
+            test_y = np.load(CACHE_DIR / "test_y.npy")
+            test_acc = count_correct(AmpWrap(model), test_x, test_y, np.arange(len(test_y))) / len(test_y)
+            final_sd = {k: v.detach().float().cpu() for k, v in model.state_dict().items()}
         info["retrain_minutes"] = round((time.time() - T_START) / 60, 1)
         info["batch"] = batch_name
         info["batch_rows"] = len(rows)
@@ -439,8 +584,7 @@ def main():
 
     log(f"TEST top-1 accuracy on test.txt ({len(test_ids)} images): {test_acc:.4f}")
     torch.save({"arch": "resnet50", "classes": classes,
-                "state_dict": {k: v.detach().float().cpu().contiguous() for k, v in model.state_dict().items()}},
-               OUT / "model.pt")
+                "state_dict": {k: v.float().contiguous() for k, v in final_sd.items()}}, OUT / "model.pt")
     (OUT / "metrics.json").write_text(json.dumps(metrics, indent=2))
     info["total_minutes"] = round((time.time() - T_START) / 60, 1)
     info["metrics"] = metrics
@@ -451,4 +595,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if os.environ.get("FOOD_DDP_ROLE") == "worker":
+        ddp_worker()
+    else:
+        main()
